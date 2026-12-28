@@ -46,11 +46,11 @@ def cache_key(media_file, whisper, demucs):
     # Deliberately exclude credentials, filenames and translation/TTS settings.
     # turbo loops under WhisperX, so that path shares the large-v3 cache entry.
     # Qwen ignores whisper.model and must not collapse on the same string.
-    model = whisper["model"]
+    model = whisper.get("model", "large-v3")
     backend = whisper.get("backend")
-    if (whisper["runtime"] == "local" and str(backend).lower() == "whisperx"
-            and "turbo" in str(model).lower()):
-        model = "large-v3"
+    if whisper["runtime"] == "local" and str(backend).lower() == "whisperx":
+        from core.asr_backend.whisper_models import effective_model
+        model = effective_model(model, whisper['language'])
     identity = {
         "schema": SCHEMA, "media_md5": digest.hexdigest(), "packages": packages,
         "runtime": whisper["runtime"], "model": model,
@@ -59,6 +59,9 @@ def cache_key(media_file, whisper, demucs):
         "backend": backend, "qwen_model": whisper.get("qwen_model"),
         "qwen_engine": whisper.get("qwen_engine"),
     }
+    if whisper["runtime"] == "local" and backend == "qwen" and whisper.get("qwen_engine") == "audiocpp":
+        # Two servers may serve different weights under the same model ID.
+        identity["audiocpp_url"] = str(whisper.get("audiocpp_url") or "").rstrip("/")
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 

@@ -176,9 +176,10 @@ def test_configured_defaults_are_used(monkeypatch, platform_env):
 
 def test_model_source_prefers_complete_local_copy(monkeypatch, tmp_path):
     monkeypatch.setattr(qwen, "load_key", lambda key: str(tmp_path))
-    assert qwen._model_source("Qwen/Qwen3-ASR-1.7B") == "Qwen/Qwen3-ASR-1.7B"
+    monkeypatch.setattr(qwen, "fetch_model", lambda repo_id: "cache:" + repo_id)
+    assert qwen._model_source("Qwen/Qwen3-ASR-1.7B") == "cache:Qwen/Qwen3-ASR-1.7B"
     (tmp_path / "Qwen3-ASR-1.7B").mkdir()
-    assert qwen._model_source("Qwen/Qwen3-ASR-1.7B") == "Qwen/Qwen3-ASR-1.7B"
+    assert qwen._model_source("Qwen/Qwen3-ASR-1.7B") == "cache:Qwen/Qwen3-ASR-1.7B"
     (tmp_path / "Qwen3-ASR-1.7B" / "config.json").write_text("{}")
     assert qwen._model_source("Qwen/Qwen3-ASR-1.7B") == str((tmp_path / "Qwen3-ASR-1.7B").resolve())
 
@@ -311,7 +312,7 @@ def test_degenerate_window_is_retried_in_shorter_windows(pipeline):
     pipeline["language"] = "zh"
 
     def asr(a, b, language):
-        if b - a > qwen.RETRY_WINDOW_SECONDS + 1:
+        if b - a > 60:
             return language, "谢谢大家。" * 300  # loops on the long window
         return language, ZH
     pipeline["asr"] = asr
@@ -342,6 +343,50 @@ def test_degenerate_short_window_retries_cover_the_clip(pipeline, seconds):
     assert second[0] == pytest.approx(first[1], abs=0.01)
     assert first[1] + second[1] == pytest.approx(seconds)
     assert [segment["text"] for segment in result["segments"]] == [ZH, ZH]
+
+
+@pytest.mark.parametrize("language", ["auto", "en"])
+def test_none_on_long_speech_retries_in_at_most_30_seconds(pipeline, language):
+    pipeline["language"] = language
+    pipeline["audio"]["raw.wav"] = ramp(68.7, RAW_BASE)
+    speech = "Here is a sentence that the model can hear on a shorter clip."
+    pipeline["asr"] = lambda a, b, lang: ("English", "None." if b - a > 30 else speech)
+
+    result = qwen.transcribe_audio("raw.wav", "raw.wav", 0, 68.7)
+    original, *retries = window_calls(pipeline)
+    assert original[1] == pytest.approx(68.7)
+    assert max(s for _, s, _ in retries) <= 30
+    assert sum(s for _, s, _ in retries) == pytest.approx(68.7)
+    assert [seg["text"] for seg in result["segments"]] == [speech] * len(retries)
+
+
+@pytest.mark.parametrize("answer", ["None.", "", "Hello."])
+def test_other_retry_pieces_cannot_hide_missing_speech(pipeline, answer):
+    pipeline["audio"]["raw.wav"] = ramp(68.7, RAW_BASE)
+
+    def asr(a, b, language):
+        if language and a == 0:
+            return language, answer
+        return "English", "The rest of the transcript is long enough to mask the missing first part. " * 2
+
+    pipeline["asr"] = asr
+    with pytest.raises(ValueError, match="still degenerate after retrying"):
+        qwen.transcribe_audio("raw.wav", "raw.wav", 0, 68.7)
+    assert "align" not in pipeline["calls"]
+
+
+@pytest.mark.parametrize("answer", ["None.", ""])
+def test_short_answer_or_silence_in_a_retry_is_valid(pipeline, answer):
+    pipeline["audio"]["raw.wav"] = ramp(68.7, RAW_BASE)
+
+    def asr(a, b, language):
+        if b - a > 30:
+            return "English", "None."
+        return "English", answer if a < 20 else "The rest of this clip contains a whole sentence."
+
+    pipeline["asr"] = asr
+    result = qwen.transcribe_audio("raw.wav", "raw.wav", 0, 68.7)
+    assert (result["segments"][0]["text"] == "None.") == bool(answer)
 
 
 def test_still_degenerate_after_retry_fails_loudly(pipeline):
@@ -1042,3 +1087,45 @@ def test_audiocpp_uses_windows_its_aligner_accepts(pipeline, monkeypatch):
     assert pipeline["calls"]["align"][1] == "Qwen3-ForcedAligner-0.6B"
     lengths = [seconds for _, seconds, _ in window_calls(pipeline)]
     assert sum(lengths) == pytest.approx(200) and max(lengths) <= qwen.AUDIOCPP_WINDOW_SECONDS < 115
+
+
+def test_qwen_keeps_run_settings_across_clips_and_cache(tmp_path, monkeypatch, audiocpp):
+    from core import _2_asr as asr
+
+    monkeypatch.chdir(tmp_path)
+    media = tmp_path / "input.wav"
+    media.write_bytes(b"same media")
+    initial = dict(runtime="local", backend="qwen", language="en", qwen_model="1.7b",
+                   qwen_engine="audiocpp", audiocpp_url="http://first")
+    current = initial.copy()
+    config = {"whisper": current, "whisper.runtime": "local", "demucs": False}
+
+    def clips(*args):
+        yield 0, 1
+        current.update(language="zh", qwen_model="0.6b", qwen_engine="mlx", audiocpp_url="http://other")
+        yield 1, 2
+
+    monkeypatch.setattr(asr, "load_key", config.__getitem__)
+    monkeypatch.setattr(asr, "find_media_file", lambda: (media, "audio"))
+    monkeypatch.setattr(asr, "prepare_audio", lambda *args: asr._RAW_AUDIO_FILE)
+    monkeypatch.setattr(asr, "split_audio", clips)
+    monkeypatch.setattr(asr, "update_key", lambda *args: None)
+    monkeypatch.setattr(asr, "save_results", lambda df: None)
+    monkeypatch.setattr(qwen, "load_key_or", lambda key, default: current.get(key.split(".")[-1], default))
+    monkeypatch.setattr(qwen, "_model_source", lambda repo: pytest.fail(f"unexpected model download: {repo}"))
+    monkeypatch.setattr(qwen, "load_key", lambda key: current[key.split(".")[-1]])
+    monkeypatch.setattr(qwen, "load_audio_segment", lambda *args: CLIPS[0])
+    monkeypatch.setattr(qwen, "trim_speech_windows", lambda raw, windows: windows)
+    asr.transcribe.__wrapped__()
+    entry = cache.read_result(cache.cache_key(media, initial, False), "complete")
+    assert entry["language"] == "en"
+    assert [s["start"] for s in entry["result"]["segments"]] == [0.1, 1.1]
+    assert [(url, model, request["language"]) for url, model, request, _ in audiocpp] == [
+        ("http://first/v1/tasks/run", "Qwen3-ASR-1.7B", "English"),
+        ("http://first/v1/tasks/run", "Qwen3-ForcedAligner-0.6B", "English"),
+    ] * 2
+    assert cache.read_result(cache.cache_key(media, current, False), "complete") is None
+    assert cache.cache_key(media, dict(initial, audiocpp_url="http://other"), False) != cache.cache_key(media, initial, False)
+    current.update(initial)
+    monkeypatch.setattr(asr, "split_audio", lambda *args: pytest.fail("expected the completed cache"))
+    asr.transcribe.__wrapped__()
